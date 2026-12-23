@@ -159,6 +159,7 @@ const suites = [
   ['selector-and-healing', process.execPath, ['test/selector-and-healing.mjs']],
   ['workflow-http-and-recipes', process.execPath, ['test/workflow-http-and-recipes.mjs']],
   ['handoff-store', process.execPath, ['test/handoff-store.mjs']],
+  ['handoff-shared-tabs', process.execPath, ['test/handoff-shared-tabs.mjs']],
   ['doctor-and-report', process.execPath, ['test/doctor-and-report.mjs']],
   ['v7-browser-integration', process.execPath, ['test/v7-browser-integration.mjs']],
   ['extension-v020-wiring', process.execPath, ['test/extension-v020-wiring.mjs']],

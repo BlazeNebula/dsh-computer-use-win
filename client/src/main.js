@@ -2437,10 +2437,13 @@ window.__ModuleLoader__.load({
       const listeners=new Set();
       let state={state:'idle',privacyCurtain:false,active:null,current:null,bySession:{},revision:0,manualResume:null,contextInbox:[],error:'',busy:false,busyOp:'',supported:null,lastSyncAt:0};
       let started=0,pollTimer=0,sseRetryTimer=0,streamAbort=null,refreshInFlight=null,refreshSeq=0,connectionEpoch=0,sseAttempt=0,stopSeq=0;
+      let stopTransport=null,streamRequest=null;
       const activeOps=new Map();
       let opTokenSeq=0;
       const closedHandoffs=new Map();
       const SSE_BACKOFF_MS=[1000,2000,4000,8000,16000];
+      const SSE_UNSUPPORTED_RETRY_MS=30000;
+      const SSE_OPEN_TIMEOUT_MS=10000;
       const notify=()=>{for(const fn of [...listeners])try{fn();}catch{}};
       const set=patch=>{state={...state,...patch};notify();};
       const computeBusyOp=()=>{
@@ -2556,100 +2559,175 @@ window.__ModuleLoader__.load({
           return {ok:false,status:0,data:null};
         }
       };
-      const schedulePoll=()=>{
-        clearTimeout(pollTimer);pollTimer=0;
-        if(started<=0||state.supported===false)return;
+      const schedulePoll=(epoch,publish)=>{
+        if(pollTimer||epoch!==connectionEpoch||started<=0||state.supported===false)return;
         const ms=state.active?1500:4000;
-        pollTimer=setTimeout(async()=>{
-          if(started<=0||state.supported===false)return;
-          await refresh();
-          if(started>0&&state.supported!==false)schedulePoll();
+        const timer=setTimeout(async()=>{
+          if(pollTimer!==timer)return;
+          if(state.supported===false){pollTimer=0;return;}
+          const snapshot=await refresh();
+          // 长连接在请求期间恢复时，不再排下一次轮询。
+          if(pollTimer!==timer)return;
+          pollTimer=0;
+          if(snapshot)publish?.();
+          schedulePoll(epoch,publish);
         },ms);
+        pollTimer=timer;
       };
-      const connectStream=async epoch=>{
+      const connectStream=async(epoch,publish)=>{
         if(started<=0||epoch!==connectionEpoch||typeof fetch!=='function'||typeof AbortController!=='function')return 'aborted';
         const ctrl=new AbortController();
         streamAbort=ctrl;
-        let receivedAny=false;
-        let firstFrameTimer=setTimeout(()=>{
-          firstFrameTimer=0;
-          if(!receivedAny&&started>0&&epoch===connectionEpoch&&state.supported!==false){
-            void refresh();
-          }
+        let receivedSnapshot=false;
+        const firstFrameTimer=setTimeout(()=>{
+          if(started<=0||epoch!==connectionEpoch||pollTimer)return;
+          void refresh().then(snapshot=>{
+            if(snapshot&&epoch===connectionEpoch&&!receivedSnapshot)publish?.();
+          });
+          schedulePoll(epoch,publish);
         },1500);
-        const clearFirstFrameTimer=()=>{if(firstFrameTimer){clearTimeout(firstFrameTimer);firstFrameTimer=0;}};
+        const openTimer=setTimeout(()=>ctrl.abort(),SSE_OPEN_TIMEOUT_MS);
+        const clearOpenTimers=()=>{clearTimeout(firstFrameTimer);clearTimeout(openTimer);};
         try{
           const res=await fetch(HANDOFF_STREAM_ROUTE,{method:'GET',cache:'no-store',credentials:'same-origin',headers:{'x-wcu-request':'1',accept:'text/event-stream'},signal:ctrl.signal});
           if(epoch!==connectionEpoch||started<=0)return 'aborted';
           if(res.status===404)return 'unsupported';
           const contentType=String(res.headers?.get?.('content-type')||'').toLowerCase();
           if(res.ok&&contentType&&!contentType.includes('text/event-stream')){
-            clearFirstFrameTimer();
-            try{const json=await res.json();if(json&&typeof json==='object'&&json.ok!==false){applySnapshot(json);receivedAny=true;}}catch{}
+            try{const json=await res.json();if(json&&typeof json==='object'&&json.ok!==false){applySnapshot(json);publish?.();}}catch{}
             return 'unsupported';
           }
           if(!res.ok||!res.body||typeof res.body.getReader!=='function')return 'retry';
-          sseAttempt=0;
-          clearTimeout(pollTimer);pollTimer=0;
           const reader=res.body.getReader(),decoder=typeof TextDecoder==='function'?new TextDecoder():null;
           let buf='';
           while(started>0&&epoch===connectionEpoch){
             const {done,value}=await reader.read();
-            if(done)break;
-            receivedAny=true;
-            clearFirstFrameTimer();
+            if(done||epoch!==connectionEpoch)break;
             buf+=decoder?decoder.decode(value,{stream:true}):String(value??'');
             let idx;
             while((idx=buf.indexOf('\n\n'))>=0){
               const chunk=buf.slice(0,idx);buf=buf.slice(idx+2);
               const dataLines=chunk.split(/\r?\n/).filter(l=>l.startsWith('data:')).map(l=>l.slice(5).trim());
-              if(dataLines.length){try{applySnapshot(JSON.parse(dataLines.join('\n')));}catch{}}
+              if(!dataLines.length)continue;
+              try{
+                const snapshot=JSON.parse(dataLines.join('\n'));
+                if(!snapshot||typeof snapshot!=='object'||Array.isArray(snapshot)||snapshot.ok===false)continue;
+                if(!receivedSnapshot){
+                  receivedSnapshot=true;
+                  sseAttempt=0;
+                  clearOpenTimers();
+                  clearTimeout(pollTimer);pollTimer=0;
+                }
+                applySnapshot(snapshot);publish?.();
+              }catch{}
             }
           }
-          return receivedAny?'disconnected':'retry';
+          return receivedSnapshot?'disconnected':'retry';
         }catch{return 'retry';}
-        finally{clearFirstFrameTimer();if(streamAbort===ctrl)streamAbort=null;}
+        finally{clearOpenTimers();ctrl.abort();if(streamAbort===ctrl)streamAbort=null;}
       };
-      const runStreamLoop=async epoch=>{
-        if(started<=0||epoch!==connectionEpoch||state.supported===false)return;
-        const outcome=await connectStream(epoch);
-        if(started<=0||epoch!==connectionEpoch||state.supported===false)return;
+      const runStreamLoop=async(epoch,publish)=>{
+        if(started<=0||epoch!==connectionEpoch)return;
+        const request=connectStream(epoch,publish);
+        streamRequest=request;
+        const outcome=await request;
+        if(streamRequest===request)streamRequest=null;
+        if(started<=0||epoch!==connectionEpoch||outcome==='aborted')return;
         if((outcome==='unsupported'||outcome==='retry')&&state.lastSyncAt===0){
-          await refresh({force:true});
-          if(started<=0||epoch!==connectionEpoch||state.supported===false)return;
+          if(await refresh({force:true}))publish?.();
+          if(started<=0||epoch!==connectionEpoch)return;
         }
-        schedulePoll();
-        if(outcome==='unsupported'||outcome==='aborted')return;
-        if(sseAttempt<SSE_BACKOFF_MS.length){
-          const delay=SSE_BACKOFF_MS[sseAttempt++];
-          clearTimeout(sseRetryTimer);
-          sseRetryTimer=setTimeout(()=>{
-            sseRetryTimer=0;
-            if(started>0&&epoch===connectionEpoch&&state.supported!==false){
-              void runStreamLoop(epoch);
-            }
-          },delay);
-        }
+        schedulePoll(epoch,publish);
+        const backoffIndex=Math.min(sseAttempt,SSE_BACKOFF_MS.length-1);
+        sseAttempt=backoffIndex+1;
+        const delay=outcome==='unsupported'?SSE_UNSUPPORTED_RETRY_MS:SSE_BACKOFF_MS[backoffIndex];
+        sseRetryTimer=setTimeout(()=>{
+          sseRetryTimer=0;
+          void runStreamLoop(epoch,publish);
+        },delay);
       };
-      const start=()=>{
-        started++;
-        if(started>1)return ()=>{stop();};
+      const startSharedStream=epoch=>{
+        const locks=globalThis.navigator?.locks;
+        if(typeof locks?.request!=='function'||typeof BroadcastChannel!=='function')return null;
+        const key='dsh-computer-use-win:handoff-stream';
+        const channel=new BroadcastChannel(key);
+        const queued=new AbortController();
+        let release;
+        const lease=new Promise(resolve=>{release=resolve;});
+        let leader=false,syncing=false,pending=false;
+        const current=()=>epoch===connectionEpoch&&!queued.signal.aborted;
+        const publish=()=>{if(current())channel.postMessage('refresh');};
+        // 每个页面仍通过自己的登录状态读取交接内容。跨页消息只通知状态有更新。
+        const sync=async()=>{
+          pending=true;
+          if(syncing)return;
+          syncing=true;
+          try{
+            while(pending&&current()&&!leader){
+              pending=false;
+              await refresh({force:true});
+            }
+          }finally{syncing=false;}
+        };
+        channel.onmessage=event=>{if(event.data==='refresh')void sync();};
+        void locks.request(key,{signal:queued.signal},async()=>{
+          if(!current())return;
+          leader=true;
+          void runStreamLoop(epoch,publish);
+          await lease;
+        }).catch(()=>{
+          if(!current())return;
+          channel.close();
+          void runStreamLoop(epoch);
+        });
+        void sync();
+        return ()=>{
+          queued.abort();
+          channel.close();
+          // 等旧页面的流退出，再把连接交给下一页。
+          release(leader?streamRequest:undefined);
+        };
+      };
+      const openTransport=()=>{
+        if(stopTransport||started<=0)return;
         const epoch=++connectionEpoch;
         sseAttempt=0;
-        // SSE pushes the initial snapshot frame immediately on connect, avoiding a redundant
-        // initial GET /api/handoff. If no SSE frame arrives within 1500ms or SSE is unavailable,
-        // connectStream/runStreamLoop automatically falls back to refresh().
+        try{stopTransport=startSharedStream(epoch);}catch{}
+        if(stopTransport)return;
+        stopTransport=()=>{};
         void runStreamLoop(epoch);
+      };
+      const closeTransport=()=>{
+        connectionEpoch++;
+        refreshSeq++;
+        clearTimeout(pollTimer);pollTimer=0;
+        clearTimeout(sseRetryTimer);sseRetryTimer=0;
+        try{streamAbort?.abort();}catch{}
+        streamAbort=null;
+        stopTransport?.();
+        stopTransport=null;
+      };
+      const page=globalThis.window;
+      const doc=globalThis.document;
+      const start=()=>{
+        started++;
+        if(started===1){
+          page?.addEventListener?.('pagehide',closeTransport);
+          page?.addEventListener?.('pageshow',openTransport);
+          doc?.addEventListener?.('freeze',closeTransport);
+          doc?.addEventListener?.('resume',openTransport);
+          openTransport();
+        }
         return ()=>{stop();};
       };
       const stop=()=>{
         started=Math.max(0,started-1);
         if(started>0)return;
-        connectionEpoch++;
-        clearTimeout(pollTimer);pollTimer=0;
-        clearTimeout(sseRetryTimer);sseRetryTimer=0;
-        try{streamAbort?.abort();}catch{}
-        streamAbort=null;
+        page?.removeEventListener?.('pagehide',closeTransport);
+        page?.removeEventListener?.('pageshow',openTransport);
+        doc?.removeEventListener?.('freeze',closeTransport);
+        doc?.removeEventListener?.('resume',openTransport);
+        closeTransport();
       };
       const dismissManualResume=()=>set({manualResume:null});
       const setManualResumeStatus=sendKind=>{
